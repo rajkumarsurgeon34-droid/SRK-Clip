@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">SRK Clip</string>
+    <string name="tile_label">SRK Clip</string>
+    <string name="tagline">Screen recorder by Dr. M. Rajkumar · ShazVerse</string>
+    <string name="start">Start recording</string>
+    <string name="stop">Stop recording</string>
+    <string name="mic">Record microphone</string>
+    <string name="quality">Quality</string>
+    <string name="countdown">3-second countdown</string>
+    <string name="my_recordings">My recordings</string>
+    <string name="empty">No recordings yet. Tap Start recording.</string>
+    <string name="notif_channel">Recording</string>
+    <string name="notif_title">SRK Clip is recording</string>
+    <string name="notif_text">Tap Stop to finish and save.</string>
+    <string name="saved">Saved to Movies/SRK Clip</string>
+    <string name="play">Play</string>
+    <string name="share">Share</string>
+    <string name="delete">Delete</string>
+    <string name="rename">Rename</string>
+</resources>

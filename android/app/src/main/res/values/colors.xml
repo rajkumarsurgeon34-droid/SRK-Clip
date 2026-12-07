@@ -1,0 +1,8 @@
+<resources>
+    <color name="srk_bg">#0B0D1C</color>
+    <color name="srk_card">#1B1F3B</color>
+    <color name="srk_red">#FF4D29</color>
+    <color name="srk_red_dark">#E8173C</color>
+    <color name="srk_text">#FFFFFF</color>
+    <color name="srk_sub">#B8BCD8</color>
+</resources>

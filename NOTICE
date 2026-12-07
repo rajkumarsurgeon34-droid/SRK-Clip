@@ -1,0 +1,10 @@
+Clipy local edition.
+Copyright 2026 Clipy.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+---
+SRK Clip modifications (2026), by Dr. M. Rajkumar / ShazVerse Technologies:
+- Desktop app renamed and rebranded from "Clipy Local" to "SRK Clip" (name,
+  identifier, icon, wordmark, window titles); build workflow replaced.
+- New Android app added under android/.

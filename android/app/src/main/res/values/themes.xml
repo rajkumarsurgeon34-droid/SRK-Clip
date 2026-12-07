@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.SRKClip" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/srk_red</item>
+        <item name="colorOnPrimary">@color/srk_text</item>
+        <item name="colorSecondary">@color/srk_red_dark</item>
+        <item name="android:windowBackground">@color/srk_bg</item>
+        <item name="android:statusBarColor">@color/srk_bg</item>
+        <item name="android:navigationBarColor">@color/srk_bg</item>
+    </style>
+</resources>

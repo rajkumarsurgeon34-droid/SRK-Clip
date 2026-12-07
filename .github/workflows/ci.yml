@@ -1,0 +1,442 @@
+# Public CI for Clipy Local. No secrets, read-only token, every action pinned
+# to a full commit SHA. Runs on pushes to main and on pull requests, including
+# pull requests from forks (`pull_request`, never `pull_request_target`).
+name: CI
+
+# SRK Clip: upstream test suite, run by hand from the Actions tab.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Decides whether the desktop jobs need to run. They take up to an hour on
+  # macOS and Windows, and desktop/ does not depend on packages/, so a pull
+  # request that touches only packages/, docs or plugins skips them. They still
+  # run for anything under desktop/, for a change to this workflow, on every
+  # push to main and on a manual run. Skipping happens per job (with `if:`)
+  # rather than with a workflow-level `paths:` filter, so the packages job
+  # always runs and the skipped jobs report as skipped instead of leaving a
+  # required check waiting forever.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # The SHAs reach the script through env, never through ${{ }} inside
+      # it. If the diff cannot be computed, the desktop jobs run (fail open).
+      - name: Check which paths changed
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          desktop=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA"); then
+              echo "Changed files:"
+              printf '%s\n' "$changed"
+              if ! printf '%s\n' "$changed" | grep -qE '^(desktop/|\.github/workflows/ci\.yml$)'; then
+                desktop=false
+              fi
+            else
+              echo "Could not diff $BASE_SHA...$HEAD_SHA; running the desktop jobs."
+            fi
+          fi
+          echo "desktop=$desktop"
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+
+  packages:
+    name: Packages (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      # With ffmpeg (x11grab, libx264), Xvfb and XTest present the capture
+      # tests also record a real virtual display.
+      - name: Install ffmpeg and a virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg xvfb xauth libxtst6
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - run: pnpm run typecheck
+      - run: pnpm test
+
+  local-rust-checks:
+    name: Local Rust checks (${{ matrix.crate }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [clipy-local-edition, clipy-local-meetings, clipy-local-moments, clipy-local-stt]
+    defaults:
+      run:
+        working-directory: desktop/src-tauri/crates/${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - run: cargo fmt --check
+
+      # Check the STT crate with its default on-device engine. Give its build
+      # script a verified archive so it never makes an unchecked download.
+      - name: Stage verified sherpa-onnx archive
+        if: matrix.crate == 'clipy-local-stt'
+        run: |
+          archive_dir=$(mktemp -d)
+          archive=sherpa-onnx-v2.0.2-linux-x64-static-lib.tar.bz2
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.2/$archive" \
+            -o "$archive_dir/$archive"
+          printf '%s  %s\n' 082743c80ec9d3fd739df174b9e46ab08ac77c9f57a1d2b09977a7fd5324727d \
+            "$archive_dir/$archive" | sha256sum --check
+          printf 'SHERPA_ONNX_ARCHIVE_DIR=%s\n' "$archive_dir" >> "$GITHUB_ENV"
+
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  desktop-macos:
+    name: Clipy Local (macOS)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: desktop/package.json
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+      # The FFmpeg framework the recorder links against, and the app icons
+      # that tauri's generate_context! embeds.
+      - run: node scripts/setup-native-deps.mjs
+      - run: pnpm tauri:icon
+
+      - name: Window typecheck and build
+        run: |
+          pnpm exec tsc --noEmit
+          pnpm run build
+
+      # Two encoder tests check their output with ffprobe.
+      - name: Install ffprobe
+        run: brew install ffmpeg
+
+      # rust-cache restores target/sherpa-onnx-prebuilt only in part: the
+      # extracted lib folder can come back without its static libraries.
+      # sherpa-onnx-sys's build script reuses any lib folder that exists
+      # without looking inside, so when its rlib has to be rebuilt the link
+      # fails with "could not find native static library". Start that crate
+      # over (it downloads the archive again) unless the libraries are there.
+      - name: Drop stale sherpa-onnx build output
+        working-directory: desktop/src-tauri
+        run: |
+          prebuilt=target/sherpa-onnx-prebuilt
+          stale=""
+          for lib in "$prebuilt"/*/lib; do
+            [ -d "$lib" ] || continue
+            [ -f "$lib/libsherpa-onnx-c-api.a" ] || stale="$lib has no libsherpa-onnx-c-api.a"
+          done
+          for out in target/debug/build/sherpa-onnx-sys-*/output; do
+            [ -f "$out" ] || continue
+            dir=$(sed -n 's/^cargo:rustc-link-search=\(native=\)\{0,1\}//p' "$out" | head -1)
+            if [ -n "$dir" ] && [ ! -f "$dir/libsherpa-onnx-c-api.a" ]; then
+              stale="$out links from $dir, which has no libsherpa-onnx-c-api.a"
+            fi
+          done
+          if [ -n "$stale" ]; then
+            echo "Rebuilding sherpa-onnx-sys: $stale"
+            rm -rf "$prebuilt"
+            cargo clean --locked -p sherpa-onnx-sys
+          fi
+
+      - name: Rust tests
+        run: bash scripts/test-rust.sh --locked --lib
+
+      - name: Validate Clipy Local's AREC (strict)
+        run: |
+          (cd scripts/vendor/arec && shasum -a 256 -c SHA256SUMS)
+          node --test scripts/arec-validator.test.mjs
+
+      - name: Local crates
+        run: |
+          (cd src-tauri/crates/clipy-local-edition && cargo test --locked)
+          (cd src-tauri/crates/clipy-local-meetings && cargo test --locked)
+          (cd src-tauri/crates/clipy-local-moments && cargo test --locked)
+          # Without its on-device engine: the macOS app uses Apple Speech, and
+          # the engine's build script would download an unchecked archive.
+          (cd src-tauri/crates/clipy-local-stt && cargo test --locked --no-default-features)
+
+      - name: Desktop script tests
+        run: node --test scripts/*.test.mjs
+
+  # Builds and tests Clipy Local on Ubuntu 24.04 against the distribution's
+  # FFmpeg (6.1), like desktop/README.md tells a person to. The Rust tests run
+  # under Xvfb with a window manager and a PulseAudio server, so the live X11,
+  # capture and audio tests record a real (virtual) display.
+  desktop-linux:
+    name: Clipy Local (Linux)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: desktop/package.json
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Tauri's Linux prerequisites, ALSA and PipeWire for audio, X11/XCB for
+      # capture and input, FFmpeg's development files for ffmpeg-sys-next
+      # (desktop/README.md lists the same packages), plus what the tests run
+      # against: Xvfb and Openbox for a display, PulseAudio for audio devices,
+      # and ffmpeg/ffprobe, which the encoder tests check their output with.
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            libasound2-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libx11-dev libxcb1-dev libxi-dev libxtst-dev libxrandr-dev libxfixes-dev \
+            libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev \
+            xvfb xauth openbox xterm x11-apps x11-utils x11-xserver-utils xdotool \
+            pulseaudio pulseaudio-utils dbus-x11 ffmpeg
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm tauri:icon
+
+      - name: Window typecheck and build
+        run: |
+          pnpm exec tsc --noEmit
+          pnpm run build
+
+      # Links target/native-deps (FFMPEG_DIR in .cargo/config.toml) to the
+      # system FFmpeg.
+      - run: node scripts/setup-native-deps.mjs
+
+      # clipy-local-stt links sherpa-onnx statically on Linux. Give its build
+      # script the verified archive so it never makes an unchecked download.
+      - name: Stage verified sherpa-onnx archive
+        run: |
+          archive_dir=$(mktemp -d)
+          archive=sherpa-onnx-v2.0.2-linux-x64-static-lib.tar.bz2
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.2/$archive" \
+            -o "$archive_dir/$archive"
+          printf '%s  %s\n' 082743c80ec9d3fd739df174b9e46ab08ac77c9f57a1d2b09977a7fd5324727d \
+            "$archive_dir/$archive" | sha256sum --check
+          printf 'SHERPA_ONNX_ARCHIVE_DIR=%s\n' "$archive_dir" >> "$GITHUB_ENV"
+
+      # A virtual 1920x1080 display with RandR, a window manager (EWMH
+      # window lists, focus), a green root with a red xterm and an xclock,
+      # and a PulseAudio server whose default output and input carry steady
+      # tones. The script prints CLIPY_X11_TEST_DISPLAY and the other
+      # variables that switch the live X11, capture and mic tests on.
+      - name: Start a virtual display and audio server
+        run: bash scripts/linux-live-test-env.sh >> "$GITHUB_ENV"
+
+      - name: Rust tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --lib
+
+      - name: Validate Clipy Local's AREC (strict)
+        run: |
+          (cd scripts/vendor/arec && sha256sum -c SHA256SUMS)
+          node --test scripts/arec-validator.test.mjs
+
+      - name: Local crates
+        run: |
+          (cd src-tauri/crates/clipy-local-edition && cargo test --locked)
+          (cd src-tauri/crates/clipy-local-meetings && cargo test --locked)
+          (cd src-tauri/crates/clipy-local-moments && cargo test --locked)
+          # With its on-device engine, as the Linux app links it.
+          (cd src-tauri/crates/clipy-local-stt && cargo test --locked)
+
+      - name: Desktop script tests
+        run: node --test scripts/*.test.mjs
+
+  desktop-windows:
+    name: Clipy Local (Windows)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Reuse dependencies across the desktop and standalone crate test builds.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/src-tauri/target
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: desktop/package.json
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # gyan.dev's shared FFmpeg 7 build: libx264, AAC and the headers
+      # ffmpeg-sys-next's bindgen needs. Checked against a pinned SHA-256.
+      - name: Download FFmpeg shared build
+        working-directory: ${{ github.workspace }}
+        env:
+          FFMPEG_WIN_URL: "https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-full_build-shared.7z"
+          FFMPEG_WIN_SHA256: "01915dfe8591248be20d3d83453c91c1f71cfd10c07460e6fa2d2e667f513606"
+          FFMPEG_ARCHIVE_NAME: "ffmpeg-7.1-full_build-shared"
+        run: |
+          $dst = "$env:RUNNER_TEMP\ffmpeg.7z"
+          Invoke-WebRequest -Uri $env:FFMPEG_WIN_URL -OutFile $dst
+          $actualHash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $env:FFMPEG_WIN_SHA256) {
+            throw "FFmpeg archive checksum mismatch: $actualHash"
+          }
+          7z x $dst -o"$env:RUNNER_TEMP\ffmpeg-extracted" -y | Out-Null
+          $stable = "$env:RUNNER_TEMP\ffmpeg"
+          Move-Item -Path (Join-Path $env:RUNNER_TEMP "ffmpeg-extracted\$env:FFMPEG_ARCHIVE_NAME") -Destination $stable
+          Get-ChildItem "$stable\include\libavcodec\avcodec.h" | Out-Null
+          Get-ChildItem "$stable\lib\avcodec.lib" | Out-Null
+          "FFMPEG_DIR=$stable" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$stable\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm tauri:icon
+      - run: pnpm run build
+
+      # tauri-build resolves bundle resources in build.rs, so the FFmpeg DLLs
+      # and the segmentation runtime must be staged before cargo runs.
+      - name: Stage FFmpeg DLLs and segmentation assets
+        run: |
+          node scripts/stage-ffmpeg-dlls.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/stage-segmentation-assets.mjs
+
+      # Downloads the pinned sherpa-onnx archive, checks its SHA-256, and hands
+      # the folder to the build so sherpa-onnx-sys never fetches its own copy.
+      - name: Stage sherpa-onnx
+        run: |
+          $line = node scripts/stage-sherpa-onnx.mjs | Where-Object { $_ -like 'SHERPA_ONNX_ARCHIVE_DIR=*' }
+          if (-not $line) { throw "stage-sherpa-onnx.mjs did not print SHERPA_ONNX_ARCHIVE_DIR" }
+          $line | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Rust tests
+        working-directory: desktop/src-tauri
+        run: |
+          # The test executables run outside the bundle. ffprobe is already on PATH.
+          $env:PATH = "$PWD\ffmpeg-bin;$PWD\sherpa-bin;$env:PATH"
+          cargo test --locked --lib --bins
+
+      - name: Test clipy-local-edition
+        working-directory: desktop/src-tauri/crates/clipy-local-edition
+        run: cargo test --locked
+
+      - name: Test clipy-local-meetings
+        working-directory: desktop/src-tauri/crates/clipy-local-meetings
+        run: cargo test --locked
+
+      - name: Test clipy-local-moments
+        working-directory: desktop/src-tauri/crates/clipy-local-moments
+        run: cargo test --locked
+
+      - name: Test clipy-local-stt
+        working-directory: desktop/src-tauri/crates/clipy-local-stt
+        run: cargo test --locked --no-default-features
